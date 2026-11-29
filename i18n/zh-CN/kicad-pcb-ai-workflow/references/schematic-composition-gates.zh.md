@@ -10,7 +10,7 @@
 4. 按真实引脚拓扑与信号流放置，然后使用短正交局部导线。**每一条电源与地/回流网络都用原生 KiCad `power:` 库符号绘制——绝不用全局标签（也不用任何其他标签）。** 把 `VIN_RAW` 与 `VIN`、开关电源轨、PGND、AGND 以及各独立电源域保留为不同的电源符号。绝不把 `PWR_FLAG` 等同于正电源或地网络符号。对**每一条**非电源的跨图接口使用项目作用域的图纸引脚与层次标签。不要把全局标签当作默认的跨图连接方式：只有真正全板通用的网络且已列入 `composition.labels.allow_global_labels` 时才允许，其余情况门禁都会报告 `LABEL_POLICY.GLOBAL`。
 5. 保存权威的 `01_WORKING/` 原理图，导出**实际的** KiCad PDF/SVG 与 XML 网表，并按下文创建与源绑定、按对象绑定的清单。必须包含全部可见字段与注释边界；保留其原生对象 UUID 清单。清单与视图通过 SHA-256 绑定到当前原理图版本。
 6. 以选择加入的构图策略运行 `schematic_style.py`。任何检测到的标题栏或注释重叠、缺失符号、非法边框、缺失子页、过期证据或不安全几何都会阻断完成。其输出是**需要视觉审查的实测几何筛查**，绝不是自动完成全部渲染几何验收的声明。
-6b. 运行 `python scripts/schematic_overlap.py /project --schematic root.kicad_sch`，对整个层次执行一次，并为每张图提供一份当前的 Konnect `get_schematic_layout` JSON（`--layout SHEET=layout.json`）。该几何输入是筛查符号边界所必需的，涵盖元件相互重叠以及原生电源符号与元件重叠（`POWER_SYMBOL.OVERLAP`），也是筛查离散元件分组（`DISCRETE_GROUP`）所必需的。缺少或不匹配任一图纸的布局都会产生 `INCOMPLETE` 并返回退出码 2，绝不能视为无重叠。越出工作表边框的内容由带工作表的 SVG 导出来筛查（`OVER_FRAME.TEXT/.WIRE/.SYMBOL`）。任何发现即阻断：KiCad ERC 不检查文本或图形重叠。`STROKE` 从 SVG 测试真实墨迹接触；页面图像仅用于可读性检查。
+   - 运行 `python scripts/schematic_overlap.py /project --schematic root.kicad_sch`，对整个层次执行一次，并为每张图提供一份当前的 Konnect `get_schematic_layout` JSON（`--layout SHEET=layout.json`）。该几何输入是筛查符号边界所必需的，涵盖元件相互重叠以及原生电源符号与元件重叠（`POWER_SYMBOL.OVERLAP`），也是筛查离散元件分组（`DISCRETE_GROUP`）所必需的。缺少或不匹配任一图纸的布局都会产生 `INCOMPLETE` 并返回退出码 2，绝不能视为无重叠。越出工作表边框的内容由带工作表的 SVG 导出来筛查（`OVER_FRAME.TEXT/.WIRE/.SYMBOL`）。任何发现即阻断：KiCad ERC 不检查文本或图形重叠。`STROKE` 从 SVG 测试真实墨迹接触；页面图像仅用于可读性检查。
 7. 运行既有的 G1 `static_review.py` 路径、独立的原生网表/ERC、有依据可溯的 AI 审查以及真正的工程师批准。拓扑失败回到 L0；外观重排不得改变原有网络。
 
 ## 只读的图纸规划
