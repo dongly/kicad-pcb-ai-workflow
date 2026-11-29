@@ -6,10 +6,12 @@ KiCad ERC does not report either class; 0/0 ERC says nothing about them.
 
   1 SHEET_FRAME   sheet boxes overlapping each other or leaving the paper   (file)
   2 OUT_OF_FRAME  items outside the paper                                     (file)
-  3 TEXT_PAIR     overlapping text, incl. label/label, ref/value, label/pin (kicad-cli SVG)
-  4 SYMBOL_PAIR   component/component overlap, power-symbol overlap, wire crossing a component (Konnect layout JSON)
-  5 WIRE_TEXT     wire running through text                                   (file + SVG)
-  6 LABEL         label not on a wire interior / text past the wire end      (file + SVG)
+  3 OVER_FRAME    wire/text/symbol outline crossing the worksheet border    (with-sheet SVG + file)
+  4 TEXT_PAIR     overlapping text, incl. label/label, ref/value, label/pin (kicad-cli SVG)
+  5 SYMBOL_PAIR   component/component overlap, power-symbol overlap, wire crossing a component (Konnect layout JSON)
+  6 WIRE_TEXT     wire running through text                                   (file + SVG)
+  7 LABEL         label not on a wire interior / text past the wire end      (file + SVG)
+  8 DISCRETE_GROUP discrete R/C/L/D circuit cluster no functional frame groups (file + --layout)
 
 Blind spot: the SVG text record carries text only. Symbol bounds come only
 from --layout (Konnect get_schematic_layout) for each sheet. Missing coverage
@@ -41,6 +43,10 @@ WIRE_TEXT_MIN = 0.3  # mm of wire inside a text box
 WIRE_SYMBOL_MIN = 0.5
 PAIR_MIN = 0.15
 SVGNS = '{http://www.w3.org/2000/svg}'
+FRAME_CROSS = 0.05   # mm beyond the worksheet inner border before it counts
+BAND_SLACK = 1.0     # worksheet art (column numbers, corner marks) lives in this margin band
+DISCRETE_PREFIXES = ('R', 'C', 'L', 'D')
+FRAME_SLACK = 2.0    # mm a cluster bbox may stick out of a frame and still count as enclosed
 
 
 def _paper(tree):
@@ -165,9 +171,11 @@ def svg_texts(path):
     return list(unique.values())
 
 
-def export_svg(cli, top, out):
-    subprocess.run([cli, 'sch', 'export', 'svg', '--exclude-drawing-sheet', '--no-background-color', '-o', str(out), str(top)],
-                   check=True, capture_output=True)
+def export_svg(cli, top, out, with_sheet=False):
+    command = [cli, 'sch', 'export', 'svg', '--no-background-color', '-o', str(out), str(top)]
+    if not with_sheet:
+        command.insert(4, '--exclude-drawing-sheet')
+    subprocess.run(command, check=True, capture_output=True)
 
 
 def svg_map(root, top_stem, trees, folder):
@@ -253,6 +261,145 @@ def check_out_of_frame(tree, name, findings):
             if out(float(v[1]), float(v[2])):
                 findings.append(('OUT_OF_FRAME', name, 'Wire endpoint outside paper', [float(v[1]), float(v[2])]))
                 break
+
+
+def drawing_frame(path):
+    """(outer, inner) worksheet border rectangles from a with-sheet SVG, or (None, None).
+
+    The worksheet draws one border per page edge plus the title block; the two
+    largest axis-aligned paths spanning at least half the page are the outer
+    page border and the inner content border.
+    """
+    try:
+        root = ET.parse(str(path)).getroot()
+    except (OSError, ET.ParseError, ValueError):
+        return None, None
+    nums = [float(v) for v in re.findall(r'-?\d+(?:\.\d+)?', root.get('viewBox', ''))]
+    if len(nums) < 4 or nums[2] <= 0 or nums[3] <= 0:
+        return None, None
+    area = nums[2] * nums[3]
+    rects = []
+    for node in root.iter(SVGNS + 'path'):
+        coords = [float(v) for v in re.findall(r'-?\d+(?:\.\d+)?', node.get('d', ''))]
+        if len(coords) < 8:
+            continue
+        xs, ys = coords[0::2], coords[1::2]
+        box = (min(xs), min(ys), max(xs), max(ys))
+        if (box[2] - box[0]) * (box[3] - box[1]) > 0.5 * area:
+            rects.append(box)
+    if not rects:
+        return None, None
+    rects.sort(key=lambda b: -((b[2] - b[0]) * (b[3] - b[1])))
+    return rects[0], (rects[1] if len(rects) > 1 else None)
+
+
+def check_drawing_frame(name, frame, texts, strokes, segments, findings):
+    """Report wires, texts and symbol outlines crossing the worksheet inner border.
+
+    Worksheet art (column numbers, corner marks) lives in the margin band
+    between the outer and inner border and is exempt; content there is not.
+    Returns False when the border could not be measured, so the caller can
+    record the sheet as unscreened instead of silently passing it.
+    """
+    outer, inner = frame
+    if not (outer and inner):
+        return False
+    def beyond(box):
+        return (box[0] < inner[0] - FRAME_CROSS or box[1] < inner[1] - FRAME_CROSS
+                or box[2] > inner[2] + FRAME_CROSS or box[3] > inner[3] + FRAME_CROSS)
+    grown = (outer[0] - BAND_SLACK, outer[1] - BAND_SLACK, outer[2] + BAND_SLACK, outer[3] + BAND_SLACK)
+    def art_band(box):
+        return box[0] >= grown[0] and box[1] >= grown[1] and box[2] <= grown[2] and box[3] <= grown[3]
+    def seg_box(a, b):
+        return (min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1]))
+    for t in texts:
+        if t['text'].strip() and beyond(t['box']) and not art_band(t['box']):
+            findings.append(('OVER_FRAME', name, 'Text "%s" crosses the drawing frame' % t['text'].strip(),
+                             {'rule': 'OVER_FRAME.TEXT', 'box': [round(v, 3) for v in t['box']]}))
+    for a, b in segments:
+        seg = seg_box(a, b)
+        if beyond(seg):
+            findings.append(('OVER_FRAME', name, 'Wire crosses the drawing frame (%g,%g)-(%g,%g)' % (a[0], a[1], b[0], b[1]),
+                             {'rule': 'OVER_FRAME.WIRE', 'segment': [round(v, 3) for v in seg]}))
+    for s in strokes:
+        if s['kind'] != 'symbol':
+            continue
+        seg = seg_box(s['a'], s['b'])
+        if beyond(seg) and not art_band(seg):
+            findings.append(('OVER_FRAME', name, 'Symbol outline crosses the drawing frame (%g,%g)-(%g,%g)' % (s['a'][0], s['a'][1], s['b'][0], s['b'][1]),
+                             {'rule': 'OVER_FRAME.SYMBOL'}))
+    return True
+
+
+def functional_frames(tree):
+    """Non-electrical graphics usable as functional frames, plus hierarchical sheet boxes."""
+    frames = []
+    for obj in children(tree, 'rectangle'):
+        start, end = child(obj, 'start'), child(obj, 'end')
+        if start is None or end is None:
+            continue
+        x1, y1 = xy(start)
+        x2, y2 = xy(end)
+        frames.append((min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)))
+    for obj in children(tree, 'polyline'):
+        pts = [(float(v[1]), float(v[2])) for v in children(child(obj, 'pts', []), 'xy')]
+        if len(pts) >= 2:
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            frames.append((min(xs), min(ys), max(xs), max(ys)))
+    frames += [box for _, box in sheet_rects(tree)]
+    return frames
+
+
+def check_discrete_groups(components, frames, name, findings, min_parts=3, gap=12.7):
+    """Report a proximity cluster of discrete parts no functional frame encloses.
+
+    R/C/L/D parts and power symbols whose inflated bounds (gap/2 each side)
+    chain together form one visible circuit group; with at least min_parts
+    discrete members and no enclosing frame that is the 'simple circuit left
+    ungrouped' case SKILL rule 2 forbids.
+    """
+    parts = [(ref, box, lib) for ref, box, lib in components
+             if _is_power_symbol(ref, lib) or ref[:1].upper() in DISCRETE_PREFIXES]
+    if len(parts) < min_parts:
+        return
+    slack = gap / 2.0
+    inflated = [(i, (box[0] - slack, box[1] - slack, box[2] + slack, box[3] + slack))
+                for i, (_, box, _) in enumerate(parts)]
+    parent = list(range(len(parts)))
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    order = sorted(inflated, key=lambda item: item[1][0])
+    for pos, (i, box) in enumerate(order):
+        for j, other in order[pos + 1:]:
+            if other[0] >= box[2]:
+                break
+            ov = _overlap(box, other)
+            w, h = _positive(ov)
+            if w > 0 and h > 0:
+                parent[find(i)] = find(j)
+    clusters = {}
+    for i, item in enumerate(parts):
+        clusters.setdefault(find(i), []).append(item)
+    for members in clusters.values():
+        discrete = [m for m in members if not _is_power_symbol(m[0], m[2])]
+        if len(discrete) < min_parts:
+            continue
+        box = (min(m[1][0] for m in members), min(m[1][1] for m in members),
+               max(m[1][2] for m in members), max(m[1][3] for m in members))
+        if any(box[0] >= f[0] - FRAME_SLACK and box[1] >= f[1] - FRAME_SLACK
+               and box[2] <= f[2] + FRAME_SLACK and box[3] <= f[3] + FRAME_SLACK for f in frames):
+            continue
+        refs = sorted(m[0] for m in discrete)
+        shown = ', '.join(refs[:8]) + (' ...' if len(refs) > 8 else '')
+        findings.append(('DISCRETE_GROUP', name,
+                         '%d discrete parts (%s) form a circuit but no functional frame groups them; add a frame or move the group to its own sheet'
+                         % (len(discrete), shown),
+                         {'rule': 'DISCRETE_GROUP.UNGROUPED', 'refs': refs,
+                          'bbox_mm': [round(v, 3) for v in box]}))
 
 
 def check_text_pairs(texts, name, findings):
@@ -460,20 +607,29 @@ def export_pdf(cli, top, folder):
     return target
 
 
-def run(root, top, cli, layouts, min_entry, png_dir=None, dpi=200):
+def run(root, top, cli, layouts, min_entry, png_dir=None, dpi=200, group_min_parts=3, group_gap=12.7, group_enabled=True):
     root = Path(root).resolve()
     trees = sheets(root, top)
     findings, summary, inputs = [], {}, {}
     rendered = []
+    frame_skipped, frame_error, svgs, frame_svgs = [], None, {}, {}
     with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
         try:
-            export_svg(cli, local(root, top), Path(tmp))
-            svgs = svg_map(root, Path(top).stem, trees, Path(tmp))
+            export_svg(cli, local(root, top), tmp)
+            svgs = svg_map(root, Path(top).stem, trees, tmp)
             if png_dir is not None:
-                rendered = render_png(export_pdf(cli, local(root, top), Path(tmp)), png_dir, dpi)
+                rendered = render_png(export_pdf(cli, local(root, top), tmp), png_dir, dpi)
+            frames_dir = tmp / 'frames'
+            frames_dir.mkdir()
+            export_svg(cli, local(root, top), frames_dir, with_sheet=True)
+            frame_svgs = svg_map(root, Path(top).stem, trees, frames_dir)
         except (OSError, subprocess.CalledProcessError) as exc:
-            svgs = {}
-            findings.append(('SVG_EXPORT', top, 'kicad-cli SVG export failed: %s' % getattr(exc, 'stderr', exc), None))
+            if not svgs:
+                svgs = {}
+                findings.append(('SVG_EXPORT', top, 'kicad-cli SVG export failed: %s' % getattr(exc, 'stderr', exc), None))
+            else:
+                frame_error = str(exc)
         for name, tree in trees.items():
             segments = wire_segments(tree)
             page_labels = labels(tree)
@@ -490,25 +646,41 @@ def run(root, top, cli, layouts, min_entry, png_dir=None, dpi=200):
             check_wire_text(segments, texts, name, findings)
             check_labels(page_labels, wire_segments(tree, buses=True), texts, name, findings, min_entry)
             if name in layouts:
-                check_symbols(_layout_components(json.loads(local(root, layouts[name]).read_text(encoding='utf-8-sig')), layouts[name]), segments, name, findings)
+                components = _layout_components(json.loads(local(root, layouts[name]).read_text(encoding='utf-8-sig')), layouts[name])
+                check_symbols(components, segments, name, findings)
+                if group_enabled:
+                    check_discrete_groups(components, functional_frames(tree), name, findings, group_min_parts, group_gap)
+            frame_checked = False
+            if name in frame_svgs:
+                frame_checked = check_drawing_frame(name, drawing_frame(frame_svgs[name]), texts,
+                                                    svg_strokes(frame_svgs[name], wire_segments(tree, buses=True)), segments, findings)
+            if not frame_checked:
+                frame_skipped.append(name)
             summary[name] = {'wires': len(segments), 'labels': len(page_labels), 'svg_texts': len(texts),
-                             'layout': 'checked' if name in layouts else 'not_provided'}
+                             'layout': 'checked' if name in layouts else 'not_provided',
+                             'drawing_frame': 'checked' if frame_checked else 'not_detected',
+                             'discrete_group': ('disabled' if not group_enabled else
+                                                'checked' if name in layouts else 'skipped_no_layout')}
     counts = {}
     for section in sorted({f[0] for f in findings}):
         counts[section] = sum(1 for f in findings if f[0] == section)
     coverage = layout_coverage(trees.keys(), layouts.keys())
     status = _layout_status(findings, coverage)
+    if frame_error:
+        findings.append(('OVER_FRAME', top, 'With-sheet SVG export failed; drawing-frame screen skipped: %s' % frame_error, None))
     manual_remaining = []
     if coverage['missing_sheets']:
-        manual_remaining.append('Symbol-body overlap was not screened on sheets missing --layout: ' + ', '.join(coverage['missing_sheets']))
+        manual_remaining.append('Symbol-body overlap and discrete-part grouping were not screened on sheets missing --layout: ' + ', '.join(coverage['missing_sheets']))
     if coverage['unexpected_sheets']:
         manual_remaining.append('Unused --layout entries do not match hierarchy sheets: ' + ', '.join(coverage['unexpected_sheets']))
+    if frame_skipped:
+        manual_remaining.append('Drawing-frame crossing was not screened on sheets without a detectable worksheet border: ' + ', '.join(frame_skipped))
     manual_remaining.append('Readability (crowding, confusing routing) is not judged by any script; look at the PNG of every page for that')
     return {'status': status,
             'scope': 'schematic_graphic_and_text_overlap_only', 'production_authorized': False,
             'layout_coverage': coverage, 'counts': counts, 'pages': summary,
             'findings': findings, 'png': rendered, 'png_dpi': dpi if rendered else None,
-            'sections': ['SHEET_FRAME', 'OUT_OF_FRAME', 'TEXT_PAIR', 'SYMBOL_PAIR', 'WIRE_TEXT', 'LABEL', 'STROKE'],
+            'sections': ['SHEET_FRAME', 'OUT_OF_FRAME', 'OVER_FRAME', 'TEXT_PAIR', 'SYMBOL_PAIR', 'WIRE_TEXT', 'LABEL', 'STROKE', 'DISCRETE_GROUP'],
             'manual_remaining': manual_remaining}
 
 
@@ -520,6 +692,9 @@ def main():
     p.add_argument('--output-dir', help='New directory for overlap-report.json (required for --png)')
     p.add_argument('--png', action='store_true', help='Also export a PDF with kicad-cli and rasterize every page to PNG in --output-dir (needs pypdfium2) for visual review')
     p.add_argument('--dpi', type=int, default=200, help='PNG resolution for --png (default 200)')
+    p.add_argument('--group-min-parts', type=int, default=3, help='Minimum discrete parts in one cluster before DISCRETE_GROUP reports (default 3)')
+    p.add_argument('--group-gap', type=float, default=12.7, help='Chain distance (mm) joining nearby discrete parts into one group (default 12.7)')
+    p.add_argument('--no-group', action='store_true', help='Skip the DISCRETE_GROUP functional-frame check entirely')
     a = p.parse_args()
     try:
         layouts = {}
@@ -536,7 +711,7 @@ def main():
             if out.exists():
                 raise ValueError('New report directory required')
             out.mkdir(parents=True)
-        r = run(a.project, a.schematic, a.kicad_cli, layouts, a.min_entry, out if a.png else None, a.dpi)
+        r = run(a.project, a.schematic, a.kicad_cli, layouts, a.min_entry, out if a.png else None, a.dpi, a.group_min_parts, a.group_gap, not a.no_group)
         if out:
             (out / 'overlap-report.json').write_text(json.dumps(r, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
         print(json.dumps(r, ensure_ascii=False, indent=2))

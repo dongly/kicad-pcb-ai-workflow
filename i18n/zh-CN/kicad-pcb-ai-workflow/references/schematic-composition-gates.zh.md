@@ -10,7 +10,7 @@
 4. 按真实引脚拓扑与信号流放置，然后使用短正交局部导线。**每一条电源与地/回流网络都用原生 KiCad `power:` 库符号绘制——绝不用全局标签（也不用任何其他标签）。** 把 `VIN_RAW` 与 `VIN`、开关电源轨、PGND、AGND 以及各独立电源域保留为不同的电源符号。绝不把 `PWR_FLAG` 等同于正电源或地网络符号。对**每一条**非电源的跨图接口使用项目作用域的图纸引脚与层次标签。不要把全局标签当作默认的跨图连接方式：只有真正全板通用的网络且已列入 `composition.labels.allow_global_labels` 时才允许，其余情况门禁都会报告 `LABEL_POLICY.GLOBAL`。
 5. 保存权威的 `01_WORKING/` 原理图，导出**实际的** KiCad PDF/SVG 与 XML 网表，并按下文创建与源绑定、按对象绑定的清单。必须包含全部可见字段与注释边界；保留其原生对象 UUID 清单。清单与视图通过 SHA-256 绑定到当前原理图版本。
 6. 以选择加入的构图策略运行 `schematic_style.py`。任何检测到的标题栏或注释重叠、缺失符号、非法边框、缺失子页、过期证据或不安全几何都会阻断完成。其输出是**需要视觉审查的实测几何筛查**，绝不是自动完成全部渲染几何验收的声明。
-6b. 运行 `python scripts/schematic_overlap.py /project --schematic root.kicad_sch`，对整个层次执行一次，并为每张图提供一份当前的 Konnect `get_schematic_layout` JSON（`--layout SHEET=layout.json`）。该几何输入是筛查符号边界所必需的，涵盖元件相互重叠以及原生电源符号与元件重叠（`POWER_SYMBOL.OVERLAP`）。缺少或不匹配任一图纸的布局都会产生 `INCOMPLETE` 并返回退出码 2，绝不能视为无重叠。任何发现即阻断：KiCad ERC 不检查文本或图形重叠。`STROKE` 从 SVG 测试真实墨迹接触；页面图像仅用于可读性检查。
+6b. 运行 `python scripts/schematic_overlap.py /project --schematic root.kicad_sch`，对整个层次执行一次，并为每张图提供一份当前的 Konnect `get_schematic_layout` JSON（`--layout SHEET=layout.json`）。该几何输入是筛查符号边界所必需的，涵盖元件相互重叠以及原生电源符号与元件重叠（`POWER_SYMBOL.OVERLAP`），也是筛查离散元件分组（`DISCRETE_GROUP`）所必需的。缺少或不匹配任一图纸的布局都会产生 `INCOMPLETE` 并返回退出码 2，绝不能视为无重叠。越出工作表边框的内容由带工作表的 SVG 导出来筛查（`OVER_FRAME.TEXT/.WIRE/.SYMBOL`）。任何发现即阻断：KiCad ERC 不检查文本或图形重叠。`STROKE` 从 SVG 测试真实墨迹接触；页面图像仅用于可读性检查。
 7. 运行既有的 G1 `static_review.py` 路径、独立的原生网表/ERC、有依据可溯的 AI 审查以及真正的工程师批准。拓扑失败回到 L0；外观重排不得改变原有网络。
 
 ## 只读的图纸规划
@@ -124,7 +124,7 @@
 
 ## 重叠与标签放置筛查（`schematic_overlap.py`）
 
-只读。用法：`python scripts/schematic_overlap.py /project --schematic root.kicad_sch [--kicad-cli PATH] [--layout SHEET=layout.json ...] [--min-entry 2.54] [--output-dir DIR] [--png [--dpi 200]]`。要获得完整几何筛查，必须为层次中的每张图纸传入一份当前 Konnect `get_schematic_layout` JSON。传入顶层 `.kicad_sch`，而不是 `.kicad_pro`（项目导出可能以 "加载原理图失败" 失败）。退出码 `0` 表示无发现且布局覆盖完整；`2` 表示有发现、布局不完整或 BLOCKED，绝不是批准。JSON 报告（`overlap-report.json`）列出各页的导线/标签/文本计数与布局覆盖状态。
+只读。用法：`python scripts/schematic_overlap.py /project --schematic root.kicad_sch [--kicad-cli PATH] [--layout SHEET=layout.json ...] [--min-entry 2.54] [--group-min-parts 3] [--group-gap 12.7] [--no-group] [--output-dir DIR] [--png [--dpi 200]]`。要获得完整几何筛查，必须为层次中的每张图纸传入一份当前 Konnect `get_schematic_layout` JSON，并且要为边框筛查保留工作表一起导出。传入顶层 `.kicad_sch`，而不是 `.kicad_pro`（项目导出可能以 "加载原理图失败" 失败）。退出码 `0` 表示无发现且布局覆盖完整；`2` 表示有发现、布局不完整或 BLOCKED，绝不是批准。JSON 报告（`overlap-report.json`）列出各页的导线/标签/文本计数、布局覆盖状态、图纸边框筛查状态与离散元件分组状态。
 
 文本与图形分开检查，因为它们的证据不同。
 
@@ -132,14 +132,18 @@
 |---|---|---|
 | `SHEET_FRAME` | `.kicad_sch` 图纸位置/尺寸 | `SHEET_FRAME.OVERLAP` 图纸边框相交；`SHEET_FRAME.OUTSIDE` 图纸超出页面 |
 | `OUT_OF_FRAME` | `.kicad_sch` 坐标与纸张尺寸对比 | `OUT_OF_FRAME` 符号/标签/文本/结点/不连接标记的锚点及导线端点落在纸外 |
+| `OVER_FRAME` | 带工作表的 `kicad-cli sch export svg`（以页面上两条最大的路径测量工作表边框）加 `.kicad_sch` 导线段 | `OVER_FRAME.WIRE` 导线越过工作表内框；`OVER_FRAME.TEXT` 文本越过内框（外框与内框之间边距带内的工作表美术元素，如列号，予以豁免）；`OVER_FRAME.SYMBOL` 符号轮廓越过内框。检测不到边框的图纸会列在 `manual_remaining` 中，绝不静默放行 |
 | `TEXT_PAIR` | `kicad-cli sch export svg` 不可见文本记录（x, y, textLength, font-size, anchor, rotate） | `TEXT_PAIR` 两个文本框重叠（两轴均 >0.15 mm）：标签压标签、位号压值、标签压引脚名 |
 | `WIRE_TEXT` | SVG 文本框与导线段对比 | `WIRE_TEXT` 导线穿过文本（进入框内 >0.3 mm） |
 | `SYMBOL_PAIR` | 每页 `--layout` 文件（Konnect `get_schematic_layout` 变换后的边界；保守的包围盒筛查） | `SYMBOL.OVERLAP` 两个元件本体相交；`POWER_SYMBOL.OVERLAP` 原生电源符号与其他符号相交；`SYMBOL_PAIR.WIRE` 导线穿过另一符号（>0.5 mm）。完整结果必须覆盖每张图纸；缺少布局时返回 `INCOMPLETE` |
 | `STROKE` | SVG 矢量路径：字形折线、导线路径、未填充符号轮廓 | `STROKE.TEXT_LINE` 导线或符号轮廓描边穿过文本字形；`STROKE.TEXT_TEXT` 两个文本的字形相触；`STROKE.WIRE_SYMBOL` 导线穿过符号轮廓。终止于轮廓上的导线属于引脚连接，交给 ERC 处理 |
 | `LABEL` | `.kicad_sch` 标签/导线/总线加 SVG 文本长度 | `LABEL.OFF_WIRE` 标签不在导线或总线上（落在裸引脚或悬空）；`LABEL.WIRE_END` 网络标签位于导线端点；`LABEL.TEXT_PAST_WIRE` 网络标签文字长于其前方导线；`LABEL.ENTRY_SHORT` 层次/全局标签的进入导线短于 `--min-entry`；`LABEL.DUPLICATE_NET` 同一张图纸上同一网络名出现两个及以上层次/全局标签（多出的标签会把导线段静默合并成一个网络，且 ERC 不告警） |
+| `DISCRETE_GROUP` | 每张图纸的 `--layout` 元件边界，加 `.kicad_sch` 中的功能框（图形矩形、折线、层次图纸框） | `DISCRETE_GROUP.UNGROUPED` 至少 `--group-min-parts`（默认 3）个离散 R/C/L/D 元件，其外扩边界在 `--group-gap`（默认 12.7 mm）内链成一组，且没有任何功能框（2 mm 容差）包住该簇的外接框。电源符号参与成簇但不计入最少数量。需要布局输入，缺布局的图纸不予筛查。`--no-group` 跳过该检查 |
 
 标签文字方向取自 SVG 导出：基线在 0°/180° 时向右延伸，90°/270° 时向上延伸，且 `justify right` 使文字终止于锚点。层次与全局标签在其锚点处连接，因此 `LABEL.WIRE_END` 只适用于网络标签。普通网络标签必须落在导线内部；层次与全局标签锚定在导线末端，且同一网络在每张图纸上只允许有一个（`LABEL.DUPLICATE_NET`）。
 
 `TEXT_PAIR` 与 `WIRE_TEXT` 使用文本框，因此也会报告临界情况（文本框重叠、字形并未相触）；`STROKE` 回答的是确切问题——「画出的墨迹是否接触画出的墨迹」，判断导线穿文本应以它为准。填充区域（符号本体填充、结点圆点）不是描边，不参与比较。
+
+`OVER_FRAME` 会把每页连同工作表一起重新导出，并从页面上两条最大的路径（外框、内容内框）测量边框；只报告越过内框的内容，两框之间边距带内的工作表美术元素予以豁免。`DISCRETE_GROUP` 是构图规则「每个简单离散电路都要成组」的几何筛查：按外扩边界把邻近的离散元件链成一组，当没有任何功能框包住该簇时上报。发现项标记的是框或图纸边界的缺失；边界划在哪里仍由工程师决定。
 
 剩余的人工工作：**可读性**。拥挤、长绕行与混乱布线不由任何脚本评判。**视觉兜底：** 加上 `--png --output-dir NEW_DIR`（需要 `python -m pip install pypdfium2`，Apache-2.0/BSD-3 许可，无系统依赖）。脚本用 kicad-cli 导出 PDF，并把每一页按 `--dpi` 栅格化为 `<stem>-page<N>.png`；打开每个 PNG 仅做可读性检查。肉眼审查对小文本不可靠，因此永远不能替代脚本各部分。
